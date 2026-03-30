@@ -1,0 +1,36 @@
+.cache/
+
+# --- ESP-IDF Build Outputs ---
+build/
+sdkconfig
+sdkconfig.old
+
+# --- Dependencies and Managed Components ---
+# Usually, you want to ignore the components downloaded by the manager 
+# to ensure everyone pulls the version specified in idf_component.yml
+managed_components/
+dependencies.lock
+
+# --- Python and Virtual Environments ---
+# ESP-IDF often creates a local .espressif or venv folder
+.espressif/
+**/__pycache__/
+*.py[cod]
+*$py.class
+venv/
+ENV/
+
+# --- Editor and IDE Specific ---
+.vscode/
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.swp
+*.bak
+.DS_Store/
+
+# --- Secret / Local Files ---
+# Never commit your private Wi-Fi credentials or certificates
+*.pem
+*.key
+local_settings.py
