@@ -27,7 +27,7 @@ ENV/
 .idea/
 *.swp
 *.bak
-.DS_Store/
+.DS_Store
 
 # --- Secret / Local Files ---
 # Never commit your private Wi-Fi credentials or certificates
