@@ -16,6 +16,7 @@ dependencies.lock
 .espressif/
 **/__pycache__/
 *.py[cod]
+.pydeps/
 *$py.class
 venv/
 ENV/
@@ -34,3 +35,5 @@ ENV/
 *.pem
 *.key
 local_settings.py
+
+*.jpg

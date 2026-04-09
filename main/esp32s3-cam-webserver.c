@@ -1,6 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/time.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_system.h"
@@ -8,12 +8,12 @@
 #include "nvs_flash.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
+#include "driver/uart.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_camera.h"
 #include "esp_psram.h"
-#include "esp_heap_caps.h"
-#include "usb_device_uvc.h"
 
-static const char *TAG = "ESP32-S3-CAM-USB";
+static const char *TAG = "ESP32-S3-CAM-STILL";
 
 #define CAM_PIN_PWDN -1
 #define CAM_PIN_RESET -1
@@ -33,48 +33,22 @@ static const char *TAG = "ESP32-S3-CAM-USB";
 #define CAM_PIN_PCLK 13
 
 #define STATUS_LED_GPIO 2
-#define FRAME_RATE 10
+#define UART_PORT UART_NUM_0
+#define UART_BAUD_RATE 921600
+#define UART_RX_BUFFER_SIZE 2048
+#define UART_TX_BUFFER_SIZE 4096
+#define UART_TIMEOUT_MS 100
 #define MJPEG_QUALITY 14
-#define UVC_BUFFER_SIZE (400 * 1024)
+#define MAX_JPEG_SIZE (1200 * 1024)
+#define CMD_BUFFER_SIZE 64
 
-typedef struct {
-    camera_fb_t *cam_fb;
-    uvc_fb_t uvc_fb;
-    bool streaming;
-    int req_width;
-    int req_height;
-    int req_rate;
-    int effective_rate;
-    uint8_t warmup_frames;
-} uvc_cam_ctx_t;
+typedef enum {
+    TRANSPORT_NONE = 0,
+    TRANSPORT_UART0 = 1,
+    TRANSPORT_USB_JTAG = 2,
+} transport_t;
 
-static uvc_cam_ctx_t s_uvc_ctx = {0};
-static uint8_t *s_uvc_xfer_buffer = NULL;
-static uint32_t s_drop_count = 0;
-static uint32_t s_frame_count = 0;
-static uint32_t s_bad_jpeg_count = 0;
-static framesize_t width_height_to_framesize(int width, int height);
-static bool is_valid_jpeg(const camera_fb_t *fb);
-
-static int clamp_rate(int rate)
-{
-    if (rate <= 0) {
-        return FRAME_RATE;
-    }
-    if (rate > 30) {
-        return 30;
-    }
-    return rate;
-}
-
-static framesize_t select_framesize(int width, int height, int rate)
-{
-    framesize_t fs = width_height_to_framesize(width, height);
-    if (rate >= 15 && fs > FRAMESIZE_VGA) {
-        return FRAMESIZE_VGA;
-    }
-    return fs;
-}
+static framesize_t s_frame_size = FRAMESIZE_VGA;
 
 static void init_status_led(void)
 {
@@ -89,23 +63,6 @@ static void init_status_led(void)
     gpio_set_level(STATUS_LED_GPIO, 0);
 }
 
-static framesize_t width_height_to_framesize(int width, int height)
-{
-    if (width >= 1280 || height >= 720) {
-        return FRAMESIZE_HD;
-    }
-    if (width >= 800 || height >= 600) {
-        return FRAMESIZE_SVGA;
-    }
-    if (width >= 640 || height >= 480) {
-        return FRAMESIZE_VGA;
-    }
-    if (width >= 480 || height >= 320) {
-        return FRAMESIZE_HVGA;
-    }
-    return FRAMESIZE_QVGA;
-}
-
 static esp_err_t init_psram(void)
 {
     esp_err_t ret = esp_psram_init();
@@ -113,8 +70,7 @@ static esp_err_t init_psram(void)
         ESP_LOGE(TAG, "PSRAM init failed: 0x%x", ret);
         return ret;
     }
-    size_t psram_size = esp_psram_get_size();
-    ESP_LOGI(TAG, "PSRAM: %d MB", psram_size / (1024 * 1024));
+    ESP_LOGI(TAG, "PSRAM: %d MB", esp_psram_get_size() / (1024 * 1024));
     return ESP_OK;
 }
 
@@ -141,7 +97,7 @@ static esp_err_t init_camera(void)
         .ledc_timer = LEDC_TIMER_0,
         .ledc_channel = LEDC_CHANNEL_0,
         .pixel_format = PIXFORMAT_JPEG,
-        .frame_size = FRAMESIZE_VGA,
+        .frame_size = s_frame_size,
         .jpeg_quality = MJPEG_QUALITY,
         .fb_count = 2,
         .fb_location = CAMERA_FB_IN_PSRAM,
@@ -154,25 +110,25 @@ static esp_err_t init_camera(void)
         return ret;
     }
 
-    sensor_t *s = esp_camera_sensor_get();
-    if (s) {
-        s->set_brightness(s, 0);
-        s->set_contrast(s, 0);
-        s->set_saturation(s, 0);
-        s->set_special_effect(s, 0);
-        s->set_whitebal(s, 1);
-        s->set_awb_gain(s, 1);
-        s->set_wb_mode(s, 0);
-        s->set_exposure_ctrl(s, 1);
-        s->set_ae_level(s, 0);
-        s->set_aec2(s, 0);
-        s->set_gain_ctrl(s, 1);
-        s->set_gainceiling(s, GAINCEILING_8X);
-        s->set_bpc(s, 1);
-        s->set_wpc(s, 1);
-        s->set_hmirror(s, 0);
-        s->set_vflip(s, 0);
-        s->set_dcw(s, 1);
+    sensor_t *sensor = esp_camera_sensor_get();
+    if (sensor) {
+        sensor->set_brightness(sensor, 0);
+        sensor->set_contrast(sensor, 0);
+        sensor->set_saturation(sensor, 0);
+        sensor->set_special_effect(sensor, 0);
+        sensor->set_whitebal(sensor, 1);
+        sensor->set_awb_gain(sensor, 1);
+        sensor->set_wb_mode(sensor, 0);
+        sensor->set_exposure_ctrl(sensor, 1);
+        sensor->set_ae_level(sensor, 0);
+        sensor->set_aec2(sensor, 0);
+        sensor->set_gain_ctrl(sensor, 1);
+        sensor->set_gainceiling(sensor, GAINCEILING_8X);
+        sensor->set_bpc(sensor, 1);
+        sensor->set_wpc(sensor, 1);
+        sensor->set_hmirror(sensor, 0);
+        sensor->set_vflip(sensor, 0);
+        sensor->set_dcw(sensor, 1);
     }
 
     return ESP_OK;
@@ -187,132 +143,258 @@ static bool is_valid_jpeg(const camera_fb_t *fb)
            fb->buf[fb->len - 2] == 0xFF && fb->buf[fb->len - 1] == 0xD9;
 }
 
-static esp_err_t uvc_start_cb(uvc_format_t format, int width, int height, int rate, void *cb_ctx)
+static esp_err_t init_serial(void)
 {
-    uvc_cam_ctx_t *ctx = (uvc_cam_ctx_t *)cb_ctx;
+    uart_config_t uart_cfg = {
+        .baud_rate = UART_BAUD_RATE,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+
+    ESP_ERROR_CHECK(uart_driver_install(UART_PORT, UART_RX_BUFFER_SIZE, UART_TX_BUFFER_SIZE, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(UART_PORT, &uart_cfg));
+    if (!usb_serial_jtag_is_driver_installed()) {
+        usb_serial_jtag_driver_config_t usb_cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+        usb_cfg.rx_buffer_size = 1024;
+        usb_cfg.tx_buffer_size = 2048;
+        ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb_cfg));
+    }
+    return ESP_OK;
+}
+
+static int quality_for_framesize(framesize_t fs)
+{
+    if (fs >= FRAMESIZE_UXGA) {
+        return 24;
+    }
+    if (fs >= FRAMESIZE_SXGA) {
+        return 22;
+    }
+    if (fs >= FRAMESIZE_XGA) {
+        return 20;
+    }
+    if (fs >= FRAMESIZE_SVGA) {
+        return 18;
+    }
+    return MJPEG_QUALITY;
+}
+
+static bool transport_write(transport_t transport, const uint8_t *data, size_t len, TickType_t ticks_to_wait)
+{
+    size_t sent = 0;
+    int idle_retries = 0;
+    const int max_idle_retries = (transport == TRANSPORT_USB_JTAG) ? 5000 : 100;
+    while (sent < len) {
+        int n = 0;
+        if (transport == TRANSPORT_UART0) {
+            n = uart_write_bytes(UART_PORT, (const char *)(data + sent), len - sent);
+        } else if (transport == TRANSPORT_USB_JTAG) {
+            size_t to_write = len - sent;
+            if (to_write > 256) {
+                to_write = 256;
+            }
+            n = usb_serial_jtag_write_bytes(data + sent, to_write, ticks_to_wait);
+        } else {
+            return false;
+        }
+        if (n < 0) {
+            return false;
+        }
+        if (n == 0) {
+            idle_retries++;
+            if (idle_retries > max_idle_retries) {
+                return false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+        idle_retries = 0;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+static esp_err_t transport_wait_tx_done(transport_t transport, TickType_t ticks_to_wait)
+{
+    if (transport == TRANSPORT_UART0) {
+        return uart_wait_tx_done(UART_PORT, ticks_to_wait);
+    }
+    if (transport == TRANSPORT_USB_JTAG) {
+        return usb_serial_jtag_wait_tx_done(ticks_to_wait);
+    }
+    return ESP_ERR_INVALID_ARG;
+}
+
+static int read_command_line(char *buffer, size_t buffer_len, transport_t *out_transport)
+{
+    size_t idx = 0;
+    uint8_t byte_uart = 0;
+    uint8_t byte_usb = 0;
+    transport_t src_transport = TRANSPORT_NONE;
+    while (idx < (buffer_len - 1)) {
+        int n_uart = uart_read_bytes(UART_PORT, &byte_uart, 1, pdMS_TO_TICKS(1));
+        int n_usb = usb_serial_jtag_read_bytes(&byte_usb, 1, pdMS_TO_TICKS(1));
+        uint8_t byte = 0;
+        if (n_uart > 0) {
+            src_transport = TRANSPORT_UART0;
+            byte = byte_uart;
+        } else if (n_usb > 0) {
+            src_transport = TRANSPORT_USB_JTAG;
+            byte = byte_usb;
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(UART_TIMEOUT_MS));
+            continue;
+        }
+        if (byte == '\r') {
+            continue;
+        }
+        if (byte == '\n') {
+            break;
+        }
+        buffer[idx++] = (char)byte;
+    }
+    buffer[idx] = '\0';
+    *out_transport = src_transport;
+    return (int)idx;
+}
+
+static void send_header(transport_t transport, const char *magic, uint32_t len, uint16_t width, uint16_t height, uint32_t status)
+{
+    uint8_t header[16];
+    memcpy(&header[0], magic, 4);
+    header[4] = (uint8_t)(len & 0xFF);
+    header[5] = (uint8_t)((len >> 8) & 0xFF);
+    header[6] = (uint8_t)((len >> 16) & 0xFF);
+    header[7] = (uint8_t)((len >> 24) & 0xFF);
+    header[8] = (uint8_t)(width & 0xFF);
+    header[9] = (uint8_t)((width >> 8) & 0xFF);
+    header[10] = (uint8_t)(height & 0xFF);
+    header[11] = (uint8_t)((height >> 8) & 0xFF);
+    header[12] = (uint8_t)(status & 0xFF);
+    header[13] = (uint8_t)((status >> 8) & 0xFF);
+    header[14] = (uint8_t)((status >> 16) & 0xFF);
+    header[15] = (uint8_t)((status >> 24) & 0xFF);
+    transport_write(transport, header, sizeof(header), pdMS_TO_TICKS(200));
+}
+
+static void send_error(transport_t transport, uint32_t code)
+{
+    send_header(transport, "ERR0", 0, 0, 0, code);
+}
+
+static void handle_capture(transport_t transport)
+{
+    gpio_set_level(STATUS_LED_GPIO, 1);
+    camera_fb_t *fb = esp_camera_fb_get();
+    gpio_set_level(STATUS_LED_GPIO, 0);
+    if (!fb) {
+        send_error(transport, 1);
+        return;
+    }
+    if (!is_valid_jpeg(fb)) {
+        esp_camera_fb_return(fb);
+        send_error(transport, 2);
+        return;
+    }
+    if (fb->len > MAX_JPEG_SIZE) {
+        esp_camera_fb_return(fb);
+        send_error(transport, 3);
+        return;
+    }
+    send_header(transport, "IMG0", fb->len, fb->width, fb->height, 0);
+    if (!transport_write(transport, fb->buf, fb->len, pdMS_TO_TICKS(10000))) {
+        esp_camera_fb_return(fb);
+        return;
+    }
+    int tx_timeout_ms = (int)((fb->len * 12) / (UART_BAUD_RATE / 1000));
+    if (tx_timeout_ms < 1000) {
+        tx_timeout_ms = 1000;
+    }
+    tx_timeout_ms += 500;
+    if (transport == TRANSPORT_USB_JTAG && tx_timeout_ms < 6000) {
+        tx_timeout_ms = 6000;
+    }
+    transport_wait_tx_done(transport, pdMS_TO_TICKS(tx_timeout_ms));
+    esp_camera_fb_return(fb);
+}
+
+static bool parse_framesize(const char *token, framesize_t *out)
+{
+    if (strcmp(token, "QVGA") == 0) {
+        *out = FRAMESIZE_QVGA;
+        return true;
+    }
+    if (strcmp(token, "VGA") == 0) {
+        *out = FRAMESIZE_VGA;
+        return true;
+    }
+    if (strcmp(token, "SVGA") == 0) {
+        *out = FRAMESIZE_SVGA;
+        return true;
+    }
+    if (strcmp(token, "XGA") == 0) {
+        *out = FRAMESIZE_XGA;
+        return true;
+    }
+    if (strcmp(token, "SXGA") == 0) {
+        *out = FRAMESIZE_SXGA;
+        return true;
+    }
+    if (strcmp(token, "UXGA") == 0) {
+        *out = FRAMESIZE_UXGA;
+        return true;
+    }
+    return false;
+}
+
+static void handle_set_size(const char *cmd, transport_t transport)
+{
+    const char *prefix = "SET ";
+    if (strncmp(cmd, prefix, strlen(prefix)) != 0) {
+        send_error(transport, 4);
+        return;
+    }
+    const char *size_name = cmd + strlen(prefix);
+    framesize_t fs = FRAMESIZE_VGA;
+    if (!parse_framesize(size_name, &fs)) {
+        send_error(transport, 5);
+        return;
+    }
     sensor_t *sensor = esp_camera_sensor_get();
-    if (format != UVC_FORMAT_JPEG) {
-        ESP_LOGW(TAG, "Host requested unsupported format: %d", format);
-        return ESP_ERR_NOT_SUPPORTED;
+    if (!sensor) {
+        send_error(transport, 6);
+        return;
     }
-
-    ctx->req_width = width;
-    ctx->req_height = height;
-    ctx->req_rate = rate;
-    ctx->effective_rate = clamp_rate(rate);
-    ctx->warmup_frames = 4;
-
-    if (sensor) {
-        framesize_t fs = select_framesize(width, height, ctx->effective_rate);
-        int quality = MJPEG_QUALITY;
-        if (ctx->effective_rate >= 20) {
-            quality = MJPEG_QUALITY + 4;
-        } else if (ctx->effective_rate >= 15) {
-            quality = MJPEG_QUALITY + 2;
-        }
-        if (quality > 30) {
-            quality = 30;
-        }
-        sensor->set_framesize(sensor, fs);
-        sensor->set_quality(sensor, quality);
+    if (sensor->set_framesize(sensor, fs) != 0) {
+        send_error(transport, 7);
+        return;
     }
-
-    for (int i = 0; i < ctx->warmup_frames; i++) {
+    if (sensor->set_quality(sensor, quality_for_framesize(fs)) != 0) {
+        send_error(transport, 9);
+        return;
+    }
+    if (fs == FRAMESIZE_UXGA) {
+        sensor->set_dcw(sensor, 0);
+    } else {
+        sensor->set_dcw(sensor, 1);
+    }
+    for (int i = 0; i < 3; i++) {
         camera_fb_t *warmup_fb = esp_camera_fb_get();
         if (!warmup_fb) {
             break;
         }
         esp_camera_fb_return(warmup_fb);
     }
-    ctx->warmup_frames = 0;
-    ctx->streaming = true;
-    gpio_set_level(STATUS_LED_GPIO, 1);
-    ESP_LOGI(TAG, "UVC start: %dx%d @%dfps (effective=%dfps)", width, height, rate, ctx->effective_rate);
-    return ESP_OK;
-}
-
-static uvc_fb_t *uvc_fb_get_cb(void *cb_ctx)
-{
-    uvc_cam_ctx_t *ctx = (uvc_cam_ctx_t *)cb_ctx;
-    if (!ctx->streaming || ctx->cam_fb != NULL) {
-        return NULL;
-    }
-
-    for (int attempt = 0; attempt < 3; attempt++) {
-        ctx->cam_fb = esp_camera_fb_get();
-        if (!ctx->cam_fb) {
-            continue;
-        }
-        if (ctx->cam_fb->len > UVC_BUFFER_SIZE) {
-            s_drop_count++;
-            ESP_LOGW(TAG, "frame too large: %u > %u", (unsigned)ctx->cam_fb->len, (unsigned)UVC_BUFFER_SIZE);
-            esp_camera_fb_return(ctx->cam_fb);
-            ctx->cam_fb = NULL;
-            continue;
-        }
-        if (!is_valid_jpeg(ctx->cam_fb)) {
-            s_bad_jpeg_count++;
-            s_drop_count++;
-            if ((s_bad_jpeg_count % 20) == 1) {
-                ESP_LOGW(TAG, "bad jpeg markers len=%u bad=%lu drops=%lu", (unsigned)ctx->cam_fb->len, (unsigned long)s_bad_jpeg_count, (unsigned long)s_drop_count);
-            }
-            esp_camera_fb_return(ctx->cam_fb);
-            ctx->cam_fb = NULL;
-            continue;
-        }
-        break;
-    }
-
-    if (!ctx->cam_fb) {
-        s_drop_count++;
-        if ((s_drop_count % 30) == 1) {
-            ESP_LOGW(TAG, "camera frame unavailable, drops=%lu", (unsigned long)s_drop_count);
-        }
-        return NULL;
-    }
-
-    struct timeval tv = {0};
-    gettimeofday(&tv, NULL);
-
-    ctx->uvc_fb.buf = ctx->cam_fb->buf;
-    ctx->uvc_fb.len = ctx->cam_fb->len;
-    ctx->uvc_fb.width = ctx->cam_fb->width;
-    ctx->uvc_fb.height = ctx->cam_fb->height;
-    ctx->uvc_fb.format = UVC_FORMAT_JPEG;
-    ctx->uvc_fb.timestamp = tv;
-    s_frame_count++;
-    if ((s_frame_count % 120) == 1) {
-        ESP_LOGI(TAG, "uvc frame ok: %ux%u len=%u frames=%lu drops=%lu", (unsigned)ctx->uvc_fb.width, (unsigned)ctx->uvc_fb.height, (unsigned)ctx->uvc_fb.len, (unsigned long)s_frame_count, (unsigned long)s_drop_count);
-    }
-    return &ctx->uvc_fb;
-}
-
-static void uvc_fb_return_cb(uvc_fb_t *fb, void *cb_ctx)
-{
-    uvc_cam_ctx_t *ctx = (uvc_cam_ctx_t *)cb_ctx;
-    (void)fb;
-    if (ctx->cam_fb) {
-        esp_camera_fb_return(ctx->cam_fb);
-        ctx->cam_fb = NULL;
-    }
-}
-
-static void uvc_stop_cb(void *cb_ctx)
-{
-    uvc_cam_ctx_t *ctx = (uvc_cam_ctx_t *)cb_ctx;
-    ctx->streaming = false;
-    ctx->warmup_frames = 0;
-    if (ctx->cam_fb) {
-        esp_camera_fb_return(ctx->cam_fb);
-        ctx->cam_fb = NULL;
-    }
-    gpio_set_level(STATUS_LED_GPIO, 0);
-    ESP_LOGI(TAG, "UVC stop");
+    s_frame_size = fs;
+    send_header(transport, "ACK0", 0, 0, 0, 0);
 }
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "ESP32-S3-CAM USB UVC starting");
+    ESP_LOGI(TAG, "ESP32-S3 still image server starting");
     ESP_LOGI(TAG, "IDF: %s", esp_get_idf_version());
 
     esp_err_t ret = nvs_flash_init();
@@ -325,29 +407,40 @@ void app_main(void)
     init_status_led();
     ESP_ERROR_CHECK(init_psram());
     ESP_ERROR_CHECK(init_camera());
+    ESP_ERROR_CHECK(init_serial());
 
-    s_uvc_xfer_buffer = heap_caps_malloc(UVC_BUFFER_SIZE, MALLOC_CAP_8BIT);
-    if (!s_uvc_xfer_buffer) {
-        ESP_LOGE(TAG, "UVC transfer buffer alloc failed");
-        return;
+    for (int i = 0; i < 4; i++) {
+        camera_fb_t *warmup_fb = esp_camera_fb_get();
+        if (!warmup_fb) {
+            break;
+        }
+        esp_camera_fb_return(warmup_fb);
     }
 
-    uvc_device_config_t uvc_cfg = {
-        .uvc_buffer = s_uvc_xfer_buffer,
-        .uvc_buffer_size = UVC_BUFFER_SIZE,
-        .start_cb = uvc_start_cb,
-        .fb_get_cb = uvc_fb_get_cb,
-        .fb_return_cb = uvc_fb_return_cb,
-        .stop_cb = uvc_stop_cb,
-        .cb_ctx = &s_uvc_ctx,
-    };
+    esp_log_level_set("*", ESP_LOG_NONE);
 
-    ESP_ERROR_CHECK(uvc_device_config(0, &uvc_cfg));
-    ESP_ERROR_CHECK(uvc_device_init());
+    ESP_LOGI(TAG, "Ready on UART0 @ %d baud and USB Serial/JTAG", UART_BAUD_RATE);
+    ESP_LOGI(TAG, "Commands: CAP, PING, SET <QVGA|VGA|SVGA|XGA|SXGA|UXGA>");
 
-    ESP_LOGI(TAG, "UVC ready. Open QuickTime/OBS and select ESP UVC Device");
-    ESP_LOGI(TAG, "Use native USB data port for video (not UART bridge)");
+    char cmd[CMD_BUFFER_SIZE];
+    transport_t transport = TRANSPORT_NONE;
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        int len = read_command_line(cmd, sizeof(cmd), &transport);
+        if (len <= 0 || transport == TRANSPORT_NONE) {
+            continue;
+        }
+        if (strcmp(cmd, "CAP") == 0) {
+            handle_capture(transport);
+            continue;
+        }
+        if (strcmp(cmd, "PING") == 0) {
+            send_header(transport, "PONG", 0, 0, 0, 0);
+            continue;
+        }
+        if (strncmp(cmd, "SET ", 4) == 0) {
+            handle_set_size(cmd, transport);
+            continue;
+        }
+        send_error(transport, 8);
     }
 }
