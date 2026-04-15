@@ -38,9 +38,10 @@ static const char *TAG = "ESP32-S3-CAM-STILL";
 #define UART_RX_BUFFER_SIZE 2048
 #define UART_TX_BUFFER_SIZE 4096
 #define UART_TIMEOUT_MS 100
-#define MJPEG_QUALITY 14
-#define MAX_JPEG_SIZE (1200 * 1024)
+#define MJPEG_QUALITY 10
+#define MAX_JPEG_SIZE (2500 * 1024)
 #define CMD_BUFFER_SIZE 64
+#define CAPTURE_FB_RETRIES 3
 
 typedef enum {
     TRANSPORT_NONE = 0,
@@ -99,7 +100,7 @@ static esp_err_t init_camera(void)
         .pixel_format = PIXFORMAT_JPEG,
         .frame_size = s_frame_size,
         .jpeg_quality = MJPEG_QUALITY,
-        .fb_count = 2,
+        .fb_count = 1,
         .fb_location = CAMERA_FB_IN_PSRAM,
         .grab_mode = CAMERA_GRAB_WHEN_EMPTY,
     };
@@ -167,19 +168,25 @@ static esp_err_t init_serial(void)
 
 static int quality_for_framesize(framesize_t fs)
 {
-    if (fs >= FRAMESIZE_UXGA) {
+    if (fs >= FRAMESIZE_QXGA) {
         return 24;
     }
+    if (fs >= FRAMESIZE_UXGA) {
+        return 14;
+    }
     if (fs >= FRAMESIZE_SXGA) {
-        return 22;
+        return 13;
     }
     if (fs >= FRAMESIZE_XGA) {
-        return 20;
+        return 12;
     }
     if (fs >= FRAMESIZE_SVGA) {
-        return 18;
+        return 11;
     }
-    return MJPEG_QUALITY;
+    if (fs >= FRAMESIZE_VGA) {
+        return 10;
+    }
+    return 9;
 }
 
 static bool transport_write(transport_t transport, const uint8_t *data, size_t len, TickType_t ticks_to_wait)
@@ -287,9 +294,16 @@ static void send_error(transport_t transport, uint32_t code)
 
 static void handle_capture(transport_t transport)
 {
-    gpio_set_level(STATUS_LED_GPIO, 1);
-    camera_fb_t *fb = esp_camera_fb_get();
-    gpio_set_level(STATUS_LED_GPIO, 0);
+    camera_fb_t *fb = NULL;
+    for (int i = 0; i < CAPTURE_FB_RETRIES; i++) {
+        gpio_set_level(STATUS_LED_GPIO, 1);
+        fb = esp_camera_fb_get();
+        gpio_set_level(STATUS_LED_GPIO, 0);
+        if (fb) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
     if (!fb) {
         send_error(transport, 1);
         return;
@@ -323,8 +337,28 @@ static void handle_capture(transport_t transport)
 
 static bool parse_framesize(const char *token, framesize_t *out)
 {
+    if (strcmp(token, "QQVGA") == 0) {
+        *out = FRAMESIZE_QQVGA;
+        return true;
+    }
+    if (strcmp(token, "QCIF") == 0) {
+        *out = FRAMESIZE_QCIF;
+        return true;
+    }
+    if (strcmp(token, "HQVGA") == 0) {
+        *out = FRAMESIZE_HQVGA;
+        return true;
+    }
     if (strcmp(token, "QVGA") == 0) {
         *out = FRAMESIZE_QVGA;
+        return true;
+    }
+    if (strcmp(token, "CIF") == 0) {
+        *out = FRAMESIZE_CIF;
+        return true;
+    }
+    if (strcmp(token, "HVGA") == 0) {
+        *out = FRAMESIZE_HVGA;
         return true;
     }
     if (strcmp(token, "VGA") == 0) {
@@ -339,12 +373,45 @@ static bool parse_framesize(const char *token, framesize_t *out)
         *out = FRAMESIZE_XGA;
         return true;
     }
+    if (strcmp(token, "HD") == 0) {
+        *out = FRAMESIZE_HD;
+        return true;
+    }
     if (strcmp(token, "SXGA") == 0) {
         *out = FRAMESIZE_SXGA;
         return true;
     }
     if (strcmp(token, "UXGA") == 0) {
         *out = FRAMESIZE_UXGA;
+        return true;
+    }
+    if (strcmp(token, "QXGA") == 0) {
+        *out = FRAMESIZE_QXGA;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_wb_mode(const char *token, int *out_mode)
+{
+    if (strcmp(token, "AUTO") == 0) {
+        *out_mode = 0;
+        return true;
+    }
+    if (strcmp(token, "SUNNY") == 0) {
+        *out_mode = 1;
+        return true;
+    }
+    if (strcmp(token, "CLOUDY") == 0) {
+        *out_mode = 2;
+        return true;
+    }
+    if (strcmp(token, "OFFICE") == 0) {
+        *out_mode = 3;
+        return true;
+    }
+    if (strcmp(token, "HOME") == 0) {
+        *out_mode = 4;
         return true;
     }
     return false;
@@ -376,7 +443,7 @@ static void handle_set_size(const char *cmd, transport_t transport)
         send_error(transport, 9);
         return;
     }
-    if (fs == FRAMESIZE_UXGA) {
+    if (fs >= FRAMESIZE_SXGA) {
         sensor->set_dcw(sensor, 0);
     } else {
         sensor->set_dcw(sensor, 1);
@@ -389,6 +456,45 @@ static void handle_set_size(const char *cmd, transport_t transport)
         esp_camera_fb_return(warmup_fb);
     }
     s_frame_size = fs;
+    send_header(transport, "ACK0", 0, 0, 0, 0);
+}
+
+static void handle_set_wb(const char *cmd, transport_t transport)
+{
+    const char *prefix = "SETWB ";
+    if (strncmp(cmd, prefix, strlen(prefix)) != 0) {
+        send_error(transport, 10);
+        return;
+    }
+
+    int wb_mode = 0;
+    if (!parse_wb_mode(cmd + strlen(prefix), &wb_mode)) {
+        send_error(transport, 11);
+        return;
+    }
+
+    sensor_t *sensor = esp_camera_sensor_get();
+    if (!sensor) {
+        send_error(transport, 6);
+        return;
+    }
+
+    if (sensor->set_whitebal(sensor, 1) != 0) {
+        send_error(transport, 12);
+        return;
+    }
+
+    int awb_gain = (wb_mode == 0) ? 1 : 0;
+    if (sensor->set_awb_gain(sensor, awb_gain) != 0) {
+        send_error(transport, 13);
+        return;
+    }
+
+    if (sensor->set_wb_mode(sensor, wb_mode) != 0) {
+        send_error(transport, 14);
+        return;
+    }
+
     send_header(transport, "ACK0", 0, 0, 0, 0);
 }
 
@@ -420,7 +526,7 @@ void app_main(void)
     esp_log_level_set("*", ESP_LOG_NONE);
 
     ESP_LOGI(TAG, "Ready on UART0 @ %d baud and USB Serial/JTAG", UART_BAUD_RATE);
-    ESP_LOGI(TAG, "Commands: CAP, PING, SET <QVGA|VGA|SVGA|XGA|SXGA|UXGA>");
+    ESP_LOGI(TAG, "Commands: CAP, PING, SET <QQVGA|QCIF|HQVGA|QVGA|CIF|HVGA|VGA|SVGA|XGA|HD|SXGA|UXGA|QXGA>, SETWB <AUTO|SUNNY|CLOUDY|OFFICE|HOME>");
 
     char cmd[CMD_BUFFER_SIZE];
     transport_t transport = TRANSPORT_NONE;
@@ -439,6 +545,10 @@ void app_main(void)
         }
         if (strncmp(cmd, "SET ", 4) == 0) {
             handle_set_size(cmd, transport);
+            continue;
+        }
+        if (strncmp(cmd, "SETWB ", 6) == 0) {
+            handle_set_wb(cmd, transport);
             continue;
         }
         send_error(transport, 8);

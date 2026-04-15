@@ -12,6 +12,13 @@ if os.path.isdir(project_deps):
 import serial
 
 MAGICS = (b"PONG", b"ACK0", b"IMG0", b"ERR0")
+HIGH_RES_SIZES = {"SXGA", "UXGA", "QXGA"}
+TRANSIENT_CAPTURE_ERROR_CODE = 1
+CAP_LOCAL_RETRIES = 3
+
+
+def fmt_ms(seconds: float) -> str:
+    return f"{seconds * 1000.0:.1f}ms"
 
 
 def read_exact(ser: serial.Serial, length: int, timeout_s: float, rx_buffer: bytearray, stall_timeout_s: float = 5.0) -> bytes:
@@ -69,6 +76,34 @@ def read_header(ser: serial.Serial, timeout_s: float, rx_buffer: bytearray, max_
     raise TimeoutError("failed to find a valid 16-byte response header")
 
 
+def expect_magic(
+    ser: serial.Serial,
+    expected_magic: bytes,
+    timeout_s: float,
+    rx_buffer: bytearray,
+    allowed_magics: tuple[bytes, ...] = MAGICS,
+) -> bytes:
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        header = read_header(ser, max(0.2, deadline - time.time()), rx_buffer)
+        magic = header[:4]
+        if magic == expected_magic:
+            return header
+        if magic not in allowed_magics:
+            raise RuntimeError(f"unexpected response magic: {header!r}")
+    raise TimeoutError(f"timed out waiting for {expected_magic!r}")
+
+
+def header_status_code(header: bytes) -> int:
+    if len(header) < 16:
+        return -1
+    return struct.unpack("<I", header[12:16])[0]
+
+
+def is_transient_capture_error(header: bytes) -> bool:
+    return header[:4] == b"ERR0" and header_status_code(header) == TRANSIENT_CAPTURE_ERROR_CODE
+
+
 def parse_jpeg_dimensions(jpg: bytes) -> tuple[int, int] | None:
     if len(jpg) < 4 or jpg[0:2] != b"\xff\xd8":
         return None
@@ -107,80 +142,149 @@ def pick_port(explicit_port: str | None) -> str:
     return ports[0]
 
 
+def sync_timeout_for_size(size_name: str) -> float:
+    # Large mode switches can take longer due to sensor reconfiguration and warmup captures.
+    if size_name in HIGH_RES_SIZES:
+        return 10.0
+    return 3.0
+
+
+def capture_header_timeout_for_size(size_name: str) -> float:
+    # First IMG0 header can take longer at high resolutions.
+    if size_name in HIGH_RES_SIZES:
+        return 8.0
+    return 4.0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", default=None)
     parser.add_argument("--baud", type=int, default=921600)
-    parser.add_argument("--size", default="VGA", choices=["QVGA", "VGA", "SVGA", "XGA", "SXGA", "UXGA"])
+    parser.add_argument(
+        "--size",
+        default="VGA",
+        choices=["QQVGA", "QCIF", "HQVGA", "QVGA", "CIF", "HVGA", "VGA", "SVGA", "XGA", "HD", "SXGA", "UXGA", "QXGA"],
+    )
+    parser.add_argument("--wb", default="AUTO", choices=["AUTO", "SUNNY", "CLOUDY", "OFFICE", "HOME"])
     parser.add_argument("--output", default="capture.jpg")
     parser.add_argument("--skip-decode", action="store_true")
-    parser.add_argument("--payload-timeout", type=float, default=20.0)
-    parser.add_argument("--max-bytes", type=int, default=300000)
+    parser.add_argument("--payload-timeout", type=float, default=35.0)
+    parser.add_argument("--max-bytes", type=int, default=2200000)
     parser.add_argument("--retries", type=int, default=3)
     parser.add_argument("--discard-captures", type=int, default=1)
+    parser.add_argument("--timing", action="store_true")
+    parser.add_argument("--fast-capture", action="store_true")
     args = parser.parse_args()
 
+    t_total_start = time.perf_counter()
     port = pick_port(args.port)
+    sync_timeout = sync_timeout_for_size(args.size)
+    header_timeout = capture_header_timeout_for_size(args.size)
     with serial.Serial(port, args.baud, timeout=0.5) as ser:
         time.sleep(1.0)
         rx_buffer = bytearray()
         sync_error = None
-        synced = False
-        for _ in range(args.retries):
-            try:
-                ser.reset_input_buffer()
-                rx_buffer.clear()
-                time.sleep(0.2)
-                ser.write(b"PING\n")
-                pong = read_header(ser, 2.0, rx_buffer)
-                if pong[:4] != b"PONG":
-                    raise RuntimeError(f"unexpected preamble response: {pong!r}")
-                ser.write(f"SET {args.size}\n".encode("ascii"))
-                set_ack = read_header(ser, 3.0, rx_buffer)
-                if set_ack[:4] != b"ACK0":
-                    raise RuntimeError(f"SET failed: {set_ack!r}")
-                synced = True
-                break
-            except Exception as e:
-                sync_error = e
+        synced = args.fast_capture
+        t_sync_start = time.perf_counter()
+        if not args.fast_capture:
+            for _ in range(args.retries):
+                try:
+                    ser.reset_input_buffer()
+                    rx_buffer.clear()
+                    time.sleep(0.2)
+                    ser.write(b"PING\n")
+                    pong = expect_magic(ser, b"PONG", 2.0, rx_buffer)
+                    if pong[:4] != b"PONG":
+                        raise RuntimeError(f"unexpected preamble response: {pong!r}")
+                    ser.write(f"SET {args.size}\n".encode("ascii"))
+                    set_ack = expect_magic(ser, b"ACK0", sync_timeout, rx_buffer)
+                    if set_ack[:4] != b"ACK0":
+                        raise RuntimeError(f"SET failed: {set_ack!r}")
+                    ser.write(f"SETWB {args.wb}\n".encode("ascii"))
+                    wb_ack = expect_magic(ser, b"ACK0", sync_timeout, rx_buffer)
+                    if wb_ack[:4] != b"ACK0":
+                        raise RuntimeError(f"SETWB failed: {wb_ack!r}")
+                    synced = True
+                    break
+                except Exception as e:
+                    sync_error = e
         if not synced:
             raise RuntimeError(f"failed to sync camera protocol: {sync_error}")
+        t_sync_done = time.perf_counter()
 
         capture_error = None
         jpg = b""
         payload_len = 0
         width = 0
         height = 0
+        transient_cap_err_count = 0
+        attempt_used = 0
+        t_capture_start = time.perf_counter()
+        t_payload_read = 0.0
         for attempt in range(args.retries):
+            attempt_used = attempt + 1
             try:
                 if attempt > 0:
                     time.sleep(0.2)
                     ser.reset_input_buffer()
                     rx_buffer.clear()
                 for _ in range(max(args.discard_captures, 0)):
-                    ser.write(b"CAP\n")
-                    d_header = read_header(ser, 4.0, rx_buffer)
-                    if d_header[:4] != b"IMG0":
+                    d_header = b""
+                    got_discard = False
+                    for _ in range(CAP_LOCAL_RETRIES):
+                        ser.write(b"CAP\n")
+                        d_header = read_header(ser, header_timeout, rx_buffer)
+                        if d_header[:4] == b"IMG0":
+                            got_discard = True
+                            break
+                        if is_transient_capture_error(d_header):
+                            transient_cap_err_count += 1
+                            time.sleep(0.08)
+                            continue
                         raise RuntimeError(f"discard CAP failed: {d_header!r}")
+                    if not got_discard:
+                        raise RuntimeError(f"discard CAP failed after retries: {d_header!r}")
                     d_len = struct.unpack("<I", d_header[4:8])[0]
                     if d_len <= 0 or d_len > args.max_bytes:
                         raise RuntimeError(f"invalid discard payload size: {d_len}")
                     _ = read_exact(ser, d_len, args.payload_timeout, rx_buffer)
                     time.sleep(0.05)
-                ser.write(b"CAP\n")
-                header = read_header(ser, 4.0, rx_buffer)
-                if header[:4] != b"IMG0":
+                header = b""
+                got_capture = False
+                for _ in range(CAP_LOCAL_RETRIES):
+                    ser.write(b"CAP\n")
+                    header = read_header(ser, header_timeout, rx_buffer)
+                    if header[:4] == b"IMG0":
+                        got_capture = True
+                        break
+                    if is_transient_capture_error(header):
+                        transient_cap_err_count += 1
+                        time.sleep(0.08)
+                        continue
                     raise RuntimeError(f"CAP failed: {header!r}")
+                if not got_capture:
+                    raise RuntimeError(f"CAP failed after retries: {header!r}")
                 payload_len = struct.unpack("<I", header[4:8])[0]
                 width = struct.unpack("<H", header[8:10])[0]
                 height = struct.unpack("<H", header[10:12])[0]
                 if payload_len <= 0 or payload_len > args.max_bytes:
                     raise RuntimeError(f"invalid payload size: {payload_len}, increase --max-bytes if needed")
+                t_payload_read_start = time.perf_counter()
                 jpg = read_exact(ser, payload_len, args.payload_timeout, rx_buffer)
+                t_payload_read = time.perf_counter() - t_payload_read_start
                 break
             except Exception as e:
                 capture_error = e
+        t_capture_done = time.perf_counter()
         if not jpg:
+            if args.timing:
+                print(
+                    "timing: "
+                    f"sync={fmt_ms(t_sync_done - t_sync_start)} "
+                    f"capture={fmt_ms(t_capture_done - t_capture_start)} "
+                    f"attempts={attempt_used}/{args.retries} "
+                    f"transient_err1={transient_cap_err_count}"
+                )
             raise RuntimeError(f"capture failed after retries: {capture_error}")
 
         with open(args.output, "wb") as f:
@@ -193,6 +297,17 @@ def main() -> None:
             if actual[0] != width or actual[1] != height:
                 print("warning: declared size and jpeg SOF size differ")
         print(f"saved_jpeg={args.output}")
+        if args.timing:
+            t_total_done = time.perf_counter()
+            print(
+                "timing: "
+                f"sync={fmt_ms(t_sync_done - t_sync_start)} "
+                f"capture={fmt_ms(t_capture_done - t_capture_start)} "
+                f"payload_read={fmt_ms(t_payload_read)} "
+                f"total={fmt_ms(t_total_done - t_total_start)} "
+                f"attempts={attempt_used}/{args.retries} "
+                f"transient_err1={transient_cap_err_count}"
+            )
 
         if args.skip_decode:
             return

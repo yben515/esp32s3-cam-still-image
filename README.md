@@ -1,6 +1,6 @@
 # ESP32-S3 CAM Still Image on Request
 
-This project turns your ESP32-S3 + OV2640 board into a still-image camera that responds to commands from a host computer over USB serial.
+This project turns your ESP32-S3 + OV2640/OV3660 board into a still-image camera that responds to commands from a host computer over USB serial.
 
 ## What it does
 
@@ -9,6 +9,7 @@ This project turns your ESP32-S3 + OV2640 board into a still-image camera that r
 - Waits for a command from Python
 - Captures one frame per request
 - Sends image bytes back in a compact binary packet
+- Supports extended frame sizes for OV3660 builds (up to `QXGA`, if supported by your `esp32-camera` version)
 
 ## Host connection
 
@@ -26,8 +27,14 @@ Send one ASCII command followed by newline (`\n`):
   Returns packet header with magic `PONG`
 - `CAP`  
   Captures one JPEG frame and returns it
-- `SET QVGA|VGA|SVGA|XGA|SXGA|UXGA`  
+- `SET QQVGA|QCIF|HQVGA|QVGA|CIF|HVGA|VGA|SVGA|XGA|HD|SXGA|UXGA|QXGA`  
   Changes capture resolution
+- `SETWB AUTO|SUNNY|CLOUDY|OFFICE|HOME`  
+  Sets white-balance mode (`AUTO` is default)
+
+Notes:
+- `QXGA` is available on OV3660-capable `esp32-camera` builds.
+- On older component versions where `QXGA` is not defined, firmware will safely reject `SET QXGA`.
 
 ## Packet format
 
@@ -63,29 +70,41 @@ ls /dev/cu.usbmodem*
 
 ## Capture script
 
-This repository includes `capture_once.py` for one-shot capture with retries, protocol sync, JPEG size verification, and optional frame discarding before final capture.
+This repository includes `capture_once.py` for one-shot capture with retries, protocol sync, JPEG size verification, white-balance selection, and optional frame discarding before final capture.
 
 Install Python dependency in your environment if needed:
 
 ```bash
-/Users/yben/Documents/slowplay/scripts/circle-recognition/.venv/bin/python -m pip install pyserial
+python -m pip install pyserial
 ```
 
 Sample capture command (stable SXGA profile):
 
 ```bash
-/Users/yben/Documents/slowplay/scripts/circle-recognition/.venv/bin/python /Users/yben/Documents/slowplay/scripts/esp_setup/esp_cam/esp32s3-cam-still-image/capture_once.py --skip-decode --port /dev/cu.usbmodem11201 --size SXGA --baud 460800 --payload-timeout 30 --retries 6 --max-bytes 500000 --discard-captures 2
+python ./capture_once.py --skip-decode --port /dev/cu.usbmodem11201 --size SXGA --wb OFFICE --baud 460800 --payload-timeout 35 --retries 6 --max-bytes 1200000 --discard-captures 2
 ```
 
 Sample capture command (UXGA profile):
 
 ```bash
-/Users/yben/Documents/slowplay/scripts/circle-recognition/.venv/bin/python /Users/yben/Documents/slowplay/scripts/esp_setup/esp_cam/esp32s3-cam-still-image/capture_once.py --skip-decode --port /dev/cu.usbmodem11201 --size UXGA --baud 460800 --payload-timeout 35 --retries 6 --max-bytes 1200000 --discard-captures 2
+python ./capture_once.py --skip-decode --port /dev/cu.usbmodem11201 --size UXGA --wb OFFICE --baud 460800 --payload-timeout 45 --retries 6 --max-bytes 2200000 --discard-captures 1
+```
+
+Fast repeated capture (skips `PING/SET/SETWB`; use only when camera is already configured to the desired size/WB):
+
+```bash
+python ./capture_once.py --skip-decode --fast-capture --port /dev/cu.usbmodem11201 --size UXGA --wb OFFICE --baud 460800 --payload-timeout 45 --retries 6 --max-bytes 2200000 --discard-captures 0
+```
+
+Sample capture command (OV3660 QXGA profile):
+
+```bash
+python ./capture_once.py --skip-decode --port /dev/cu.usbmodem11201 --size QXGA --wb OFFICE --baud 460800 --payload-timeout 40 --retries 6 --max-bytes 2200000 --discard-captures 2
 ```
 
 ## Notes
 
 - The current firmware is optimized for request/response still capture, not continuous UVC streaming.
-- OV2640 max is `UXGA (1600x1200)`, supported by `SET UXGA`.
-- Firmware auto-increases JPEG compression level at higher resolutions to keep transfer stable.
+- OV2640 max is `UXGA (1600x1200)`. OV3660 supports higher resolutions including `QXGA (2048x1536)` when available in your component version.
+- JPEG quality is tuned for clearer still images (`lower` quality number = better quality / larger files).
 - Flash with `/dev/tty.usbserial-*`, then send capture commands on `/dev/cu.usbmodem*`.
