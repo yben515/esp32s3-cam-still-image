@@ -61,12 +61,30 @@ idf.py build
 idf.py -p /dev/tty.usbserial-1110 flash
 ```
 
+Current dual-port setup example (new board):
+
+```bash
+# flash/UART port
+idf.py -p /dev/tty.usbmodem5C372145511 flash
+```
+
+Legacy flash port example (previous board):
+
+```bash
+idf.py -p /dev/tty.usbserial-1110 flash
+```
+
+
 If the serial port changes, list ports and use the current one:
 
 ```bash
 ls /dev/tty.usbserial-*
+ls /dev/tty.usbmodem*
 ls /dev/cu.usbmodem*
 ```
+/dev/cu.usbmodem5C372145511
+/dev/cu.usbmodem11201
+/dev/tty.usbmodem5C372145511 
 
 ## Capture script
 
@@ -81,8 +99,16 @@ python -m pip install pyserial
 Sample capture command (stable SXGA profile):
 
 ```bash
+# current dual-port setup (capture on USB Serial/JTAG port)
 python ./capture_once.py --skip-decode --port /dev/cu.usbmodem11201 --size SXGA --wb OFFICE --baud 460800 --payload-timeout 35 --retries 6 --max-bytes 1200000 --discard-captures 2
 ```
+
+Legacy capture port example (previous board):
+
+```bash
+python ./capture_once.py --skip-decode --port /dev/cu.usbmodem5C372145511 --size SXGA --wb OFFICE --baud 460800 --payload-timeout 35 --retries 6 --max-bytes 1200000 --discard-captures 2
+```
+
 
 Sample capture command (UXGA profile):
 
@@ -101,6 +127,7 @@ Sample capture command (OV3660 QXGA profile):
 ```bash
 python ./capture_once.py --skip-decode --port /dev/cu.usbmodem11201 --size QXGA --wb OFFICE --baud 460800 --payload-timeout 40 --retries 6 --max-bytes 2200000 --discard-captures 2
 ```
+
 
 ## Notes
 
